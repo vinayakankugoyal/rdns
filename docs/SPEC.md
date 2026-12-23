@@ -1,3 +1,11 @@
+| L3 | `download` returns the domains of a list served with a 2xx status | witness | `l3_download_loads_the_list` |
+| L4 | `download` fails on an HTTP error status, a body with no `0.0.0.0 <domain>` entries (an error page), a refused connection, or no complete answer within the timeout, including a body that stops halfway | witness | `l4_download_failures` |
+| S1 | If the blocklist can't be downloaded, rdns exits with status 1 and gives the reason on stderr | witness | `s1_exits_without_a_blocklist` |
+| S2 | rdns answers no query before the blocklist has loaded: its DNS port is closed until then, so clients (including the machine's own resolver, if it points at rdns) are refused at once rather than left waiting. Afterwards blocked names get 0.0.0.0 | witness | `s2_answers_only_after_the_list_loads` |
+
+rdns downloads the list once, at startup, and doesn't retry. Recovering
+from a failed download is left to the service manager: with systemd's
+`Restart=always` it is started again until the download succeeds.
 # The rdns specification
 
 This document says precisely what rdns guarantees, and how each guarantee
@@ -176,7 +184,8 @@ deadline is carried by the SOA, not by a record of the answer.
 ## 4. Blocklist
 
 Source: [`src/blocklist.rs`](../src/blocklist.rs) ·
-Tests: [`src/spec/blocklist_spec.rs`](../src/spec/blocklist_spec.rs)
+Tests: [`src/spec/blocklist_spec.rs`](../src/spec/blocklist_spec.rs) ·
+[`tests/startup.rs`](../tests/startup.rs)
 
 | ID | Property | Check | Test |
 |----|----------|-------|------|
@@ -288,5 +297,5 @@ name decoder makes the model fail to compile.
   (R4, F8, F9).
 - **Resource limits.** The cache isn't bounded in size, and nothing limits
   query rate.
-- **The TUI, metrics endpoint and blocklist download** are outside the
-  spec.
+- **The TUI and metrics endpoint** are outside the spec, and so is
+  refreshing the blocklist: rdns loads it once, at startup (L3, L4, S1, S2).

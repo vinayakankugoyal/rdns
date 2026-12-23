@@ -59,6 +59,11 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     min_cache_ttl: u32,
 
+    /// Hosts-format blocklist to download at startup. rdns exits if it
+    /// can't be downloaded or has no entries.
+    #[arg(long, default_value = blocklist::DEFAULT_URL)]
+    blocklist_url: String,
+
     /// Disable the TUI and run in headless mode
     #[arg(long, default_value_t = false)]
     no_tui: bool,
@@ -288,6 +293,24 @@ async fn cleanup_cache(server: Arc<Server>) {
 async fn main() -> io::Result<()> {
     let args = Args::parse();
 
+    // rdns doesn't answer DNS without its blocklist. A failed download is
+    // fatal: exiting lets the service manager start rdns again later
+    // (systemd: Restart=always), when the network may be up. The DNS port
+    // is bound only afterwards, so a machine that resolves through rdns
+    // itself has its queries refused, not left hanging, until then.
+    let domains = match blocklist::download(&args.blocklist_url, blocklist::DOWNLOAD_TIMEOUT).await
+    {
+        Ok(domains) => domains,
+        Err(e) => {
+            eprintln!(
+                "rdns: not starting: can't download the blocklist from {}: {}",
+                args.blocklist_url, e
+            );
+            std::process::exit(1);
+        }
+    };
+    eprintln!("rdns: blocklist loaded: {} domains", domains.len());
+
     let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
 
     let server = Arc::new(Server {
@@ -295,22 +318,11 @@ async fn main() -> io::Result<()> {
         resolver_addr: args.resolver,
         upstream_timeout: UPSTREAM_TIMEOUT,
         cache: DNSCache::new(args.min_cache_ttl),
-        blocklist: Arc::new(DNSBlocklist::new()),
+        blocklist: Arc::new(DNSBlocklist::from_domains(domains)),
         log_tx: log_tx.clone(),
     });
 
     tokio::spawn(run_metrics_server());
-
-    tokio::spawn({
-        let server = Arc::clone(&server);
-        async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            match server.blocklist.update().await {
-                Ok(count) => server.log(format!("Blocklist loaded: {} domains", count)),
-                Err(e) => server.log(format!("Failed to update blocklist: {}", e)),
-            }
-        }
-    });
 
     tokio::spawn(cleanup_cache(Arc::clone(&server)));
 

@@ -49,6 +49,12 @@ It's like a bouncer for your internet traffic, but written in Rust so it's *memo
     sudo ./target/release/rdns --no-tui
     ```
 
+    **No blocklist, no rdns:**
+    rdns downloads its blocklist before it answers a single query. If the download fails (no network, an HTTP error, a timeout, or a page with no `0.0.0.0 <domain>` entries), it prints why to stderr and exits with status 1, so run it under something that restarts it, like systemd's `Restart=always`. A different list:
+    ```bash
+    sudo ./target/release/rdns --blocklist-url https://example.com/hosts
+    ```
+
 3.  **Point your DNS to it:**
     Change your computer's DNS settings to `127.0.0.1`.
     *Warning: If you break your internet, don't call us. We're probably debugging a borrow checker error.*
