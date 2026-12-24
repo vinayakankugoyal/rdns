@@ -191,6 +191,7 @@ Tests: [`src/spec/blocklist_spec.rs`](../src/spec/blocklist_spec.rs) ·
 |----|----------|-------|------|
 | L1 | `parse_hosts` keeps exactly the `0.0.0.0 <domain>` lines, ignoring comments, blank lines and other addresses | witness | `l1_parse_hosts` |
 | L2 | `contains(n) = contains(lowercase(n))`, for entries and queries in any case | witness | `l2_matching_ignores_case` |
+| L5 | A listed name blocks itself and every name under it: `contains(n)` holds if `n` or any parent of `n` is listed. Lookalikes (`notexample.com` for `example.com`) and parents of listed names (`com`) are not blocked | witness | `l5_matching_checks_subdomain` |
 
 ## 5. Forwarder, end to end
 

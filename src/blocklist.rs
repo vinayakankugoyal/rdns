@@ -36,13 +36,23 @@ impl DNSBlocklist {
         *self.store.write().unwrap() = domains;
     }
 
-    /// Returns whether `domain` (dotted presentation form) is blocked.
-    /// Matching ignores ASCII case, as DNS does (RFC 4343).
+    /// Returns whether `domain` (dotted presentation form) or any name it
+    /// is under is blocked: an entry `example.com` also blocks
+    /// `ads.example.com`, but not `notexample.com`. Matching ignores ASCII
+    /// case, as DNS does (RFC 4343).
     pub fn contains(&self, domain: &str) -> bool {
-        self.store
-            .read()
-            .unwrap()
-            .contains(&domain.to_ascii_lowercase())
+        let domain = domain.to_ascii_lowercase();
+        let store = self.store.read().unwrap();
+        let mut name = domain.as_str();
+        loop {
+            if store.contains(name) {
+                return true;
+            }
+            match name.split_once('.') {
+                Some((_, parent)) => name = parent,
+                None => return false,
+            }
+        }
     }
 
     /// Returns the number of blocked domains.

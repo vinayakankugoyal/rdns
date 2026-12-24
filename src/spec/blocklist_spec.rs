@@ -36,6 +36,24 @@ fn l2_matching_ignores_case() {
     }
 }
 
+/// L5. A listed name also blocks every name under it: contains(n) holds
+/// if n or any of its parents is listed. A name that merely ends in the
+/// same characters (notexample.com) is not under it, and a parent of a
+/// listed name (com) is not blocked.
+#[test]
+fn l5_matching_checks_subdomain() {
+    let bl = DNSBlocklist::new();
+    bl.replace(parse_hosts(
+        "0.0.0.0 example.com\n0.0.0.0 Tracker.Example.NET\n",
+    ));
+    assert!(bl.contains("ads.example.com"));
+    assert!(!bl.contains("example.ads.com"));
+    assert!(bl.contains("x.y.example.com"));
+    assert!(bl.contains("Pixel.TRACKER.example.net"));
+    assert!(!bl.contains("notexample.com"));
+    assert!(!bl.contains("com"));
+}
+
 #[path = "http_fixture.rs"]
 mod http_fixture;
 use http_fixture::{Reply, refused_url, send, serve};
