@@ -48,10 +48,11 @@ impl DNSBlocklist {
             if store.contains(name) {
                 return true;
             }
-            match name.split_once('.') {
-                Some((_, parent)) => name = parent,
-                None => return false,
-            }
+
+            let Some((_, parent)) = name.split_once('.') else {
+                return false;
+            };
+            name = parent;
         }
     }
 
