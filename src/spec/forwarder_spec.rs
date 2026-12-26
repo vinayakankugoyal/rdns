@@ -4,7 +4,7 @@
 //! scripted fake upstream resolver and a fake client.
 
 use super::*;
-use crate::packet::{RCODE_NOTIMP, RCODE_NXDOMAIN, TYPE_AAAA};
+use crate::packet::{Question, RCODE_NOTIMP, RCODE_NXDOMAIN, TYPE_AAAA};
 
 fn wire(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
@@ -79,7 +79,7 @@ fn tc_of(m: &[u8]) -> bool {
 }
 
 /// A query the fake upstream received, and where it came from.
-struct Upstream {
+struct Received {
     query: Vec<u8>,
     from: SocketAddr,
 }
@@ -92,12 +92,19 @@ struct Harness {
 
 impl Harness {
     async fn new() -> Self {
-        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Upstream::Udp(socket.local_addr().unwrap());
+        Self::with_upstream(upstream, socket, Duration::from_millis(300)).await
+    }
+
+    /// rdns forwarding to `upstream`, with `socket` listening for plain UDP
+    /// queries.
+    async fn with_upstream(upstream: Upstream, socket: UdpSocket, timeout: Duration) -> Self {
         let (log_tx, _) = broadcast::channel(LOG_CHANNEL_CAPACITY);
         let server = Arc::new(Server {
             client_socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            resolver_addr: upstream.local_addr().unwrap(),
-            upstream_timeout: Duration::from_millis(300),
+            upstream,
+            upstream_timeout: timeout,
             cache: DNSCache::new(0),
             blocklist: Arc::new(DNSBlocklist::new()),
             log_tx,
@@ -105,7 +112,7 @@ impl Harness {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         Self {
             server,
-            upstream,
+            upstream: socket,
             client,
         }
     }
@@ -117,26 +124,26 @@ impl Harness {
     }
 
     /// Sends `q` from the client and returns the query the upstream saw.
-    async fn forward(&self, q: Vec<u8>) -> Upstream {
+    async fn forward(&self, q: Vec<u8>) -> Received {
         self.ask(q);
         self.upstream_recv().await
     }
 
-    async fn upstream_recv(&self) -> Upstream {
+    async fn upstream_recv(&self) -> Received {
         let mut buf = [0u8; 4096];
         let (n, from) =
             tokio::time::timeout(Duration::from_secs(2), self.upstream.recv_from(&mut buf))
                 .await
                 .expect("upstream got no query")
                 .unwrap();
-        Upstream {
+        Received {
             query: buf[..n].to_vec(),
             from,
         }
     }
 
     /// Replies as the upstream resolver.
-    async fn reply(&self, to: &Upstream, bytes: &[u8]) {
+    async fn reply(&self, to: &Received, bytes: &[u8]) {
         self.upstream.send_to(bytes, to.from).await.unwrap();
     }
 
@@ -573,4 +580,240 @@ async fn f7_blocking() {
     let r = DNSPacket::from_bytes(&h.client_recv().await).unwrap();
     assert_eq!(r.answers[0].data, [0; 16]);
     assert!(h.upstream_is_quiet().await, "blocked query went upstream");
+}
+
+/// What the fake DNS-over-HTTPS resolver does with a query.
+#[derive(Clone)]
+enum Doh {
+    /// Answers with this status, content type and body.
+    Send(u16, &'static str, Vec<u8>),
+    Stall,
+}
+
+const DNS_MESSAGE: &str = "application/dns-message";
+
+/// A request the fake DNS-over-HTTPS resolver received.
+struct DohRequest {
+    content_type: String,
+    accept: String,
+    body: Vec<u8>,
+}
+
+/// Starts a fake DNS-over-HTTPS resolver on loopback (cleartext HTTP/2: the
+/// TLS layer is rustls's) and a UDP socket on the same port number, which
+/// would see any fallback to plain DNS.
+async fn doh_server(
+    reply: Doh,
+) -> (
+    SocketAddr,
+    UdpSocket,
+    tokio::sync::mpsc::UnboundedReceiver<DohRequest>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let route = warp::post()
+        .and(warp::path!("dns-query"))
+        .and(warp::header("content-type"))
+        .and(warp::header("accept"))
+        .and(warp::body::bytes())
+        .then(
+            move |content_type, accept, body: warp::hyper::body::Bytes| {
+                let _ = tx.send(DohRequest {
+                    content_type,
+                    accept,
+                    body: body.to_vec(),
+                });
+                let reply = reply.clone();
+                async move {
+                    match reply {
+                        Doh::Stall => std::future::pending().await,
+                        Doh::Send(status, content_type, body) => warp::http::Response::builder()
+                            .status(status)
+                            .header("content-type", content_type)
+                            .body(body)
+                            .unwrap(),
+                    }
+                }
+            },
+        );
+    loop {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        // The TCP port of the same number may be taken: pick again.
+        if let Ok((_, server)) = warp::serve(route.clone()).try_bind_ephemeral(addr) {
+            tokio::spawn(server);
+            return (addr, udp, rx);
+        }
+    }
+}
+
+fn doh_upstream(addr: SocketAddr) -> Upstream {
+    Upstream::cleartext_for_tests(&format!("http://{addr}/dns-query"))
+}
+
+fn doh_answer(name: &str) -> Vec<u8> {
+    message(0, 0x8180, [1, 0, 0], name, &a_record(600, [192, 0, 2, 7]))
+}
+
+/// F11. Over HTTPS, a query is POSTed as `application/dns-message` with ID
+/// 0 and is otherwise the client's; the answer is relayed verbatim under
+/// the client's ID and cached.
+#[tokio::test]
+async fn f11_doh_forward_then_cache_hit() {
+    let answer = doh_answer("a.test");
+    let (addr, udp, mut requests) = doh_server(Doh::Send(200, DNS_MESSAGE, answer.clone())).await;
+    let h = Harness::with_upstream(doh_upstream(addr), udp, Duration::from_secs(2)).await;
+
+    let q = query(0xBEEF, "a.test");
+    h.ask(q.clone());
+    let r = h.client_recv().await;
+    assert_eq!(id_of(&r), 0xBEEF);
+    assert_eq!(r[2..], answer[2..]);
+
+    let seen = requests.try_recv().unwrap();
+    assert_eq!(seen.content_type, DNS_MESSAGE);
+    assert_eq!(seen.accept, DNS_MESSAGE);
+    assert_eq!(id_of(&seen.body), 0);
+    assert_eq!(seen.body[2..], q[2..]);
+
+    h.ask(query(0xCAFE, "a.test"));
+    let cached = h.client_recv().await;
+    assert_eq!(id_of(&cached), 0xCAFE);
+    assert!(cached.ends_with(&[192, 0, 2, 7]));
+    assert!(requests.try_recv().is_err(), "cache hit went upstream");
+    assert!(h.upstream_is_quiet().await, "query sent in plaintext");
+}
+
+/// F12. Whatever goes wrong with the HTTPS resolver, the client gets
+/// SERVFAIL, nothing is cached, and the query is never sent as plain DNS.
+#[tokio::test]
+async fn f12_doh_failures_never_fall_back_to_plaintext() {
+    let answer = doh_answer("a.test");
+    let mut query_echoed = answer.clone();
+    query_echoed[2] &= 0x7f; // QR = 0
+    let cases = [
+        ("HTTP error", Doh::Send(500, DNS_MESSAGE, answer.clone())),
+        ("redirect", Doh::Send(302, DNS_MESSAGE, answer.clone())),
+        ("not DNS", Doh::Send(200, "text/html", answer.clone())),
+        ("garbage", Doh::Send(200, DNS_MESSAGE, vec![0xFF; 40])),
+        ("empty", Doh::Send(200, DNS_MESSAGE, vec![])),
+        (
+            "too large",
+            Doh::Send(200, DNS_MESSAGE, {
+                let mut big = answer.clone();
+                big.resize(65536, 0);
+                big
+            }),
+        ),
+        (
+            "wrong question",
+            Doh::Send(200, DNS_MESSAGE, doh_answer("b.test")),
+        ),
+        ("not a response", Doh::Send(200, DNS_MESSAGE, query_echoed)),
+        ("no answer", Doh::Stall),
+    ];
+    let mut harnesses = Vec::new();
+    for (what, reply) in cases {
+        let (addr, udp, requests) = doh_server(reply).await;
+        harnesses.push((what, addr, udp, Some(requests)));
+    }
+    // Nothing listens on this TCP port.
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    harnesses.push(("refused", udp.local_addr().unwrap(), udp, None));
+
+    for (what, addr, udp, requests) in harnesses {
+        let h = Harness::with_upstream(doh_upstream(addr), udp, Duration::from_millis(500)).await;
+        h.ask(query(42, "a.test"));
+        let r = h.client_recv().await;
+        assert_eq!(id_of(&r), 42, "{what}");
+        assert_eq!(rcode_of(&r), RCODE_SERVFAIL, "{what}");
+        if let Some(mut requests) = requests {
+            assert!(requests.try_recv().is_ok(), "{what}: resolver not asked");
+        }
+        for name in ["a.test", "b.test"] {
+            let question = Question {
+                name: wire(name),
+                tp: 1,
+                class: 1,
+            };
+            assert!(
+                h.server.cache.get(&question, false).is_none(),
+                "{what}: cached {name}"
+            );
+        }
+        assert!(h.upstream_is_quiet().await, "{what}: sent in plaintext");
+    }
+}
+
+/// F13. A connection that dies silently (packets vanish, no FIN or RST) is
+/// noticed and replaced in time to answer the query that hit it.
+#[tokio::test]
+async fn f13_doh_survives_a_dead_connection() {
+    let (addr, udp, mut requests) =
+        doh_server(Doh::Send(200, DNS_MESSAGE, doh_answer("a.test"))).await;
+
+    // A TCP relay in front of the resolver. `freeze` makes the connections
+    // open at that moment go silent while staying open.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay.local_addr().unwrap();
+    let (freeze, frozen) = tokio::sync::watch::channel(());
+    tokio::spawn(async move {
+        while let Ok((mut near, _)) = relay.accept().await {
+            let mut frozen = frozen.clone();
+            frozen.mark_unchanged();
+            tokio::spawn(async move {
+                let mut far = tokio::net::TcpStream::connect(addr).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                    _ = frozen.changed() => std::future::pending().await,
+                }
+            });
+        }
+    });
+
+    let h = Harness::with_upstream(doh_upstream(relay_addr), udp, UPSTREAM_TIMEOUT).await;
+    // CD = 1 answers aren't cached (F8), so every query goes upstream.
+    let ask = |id| h.ask(message(id, 0x0110, [0, 0, 0], "a.test", &[]));
+    ask(1);
+    assert_eq!(rcode_of(&h.client_recv().await), RCODE_NOERROR);
+    requests.try_recv().unwrap();
+
+    freeze.send(()).unwrap();
+    ask(2);
+    let mut buf = [0; 512];
+    let wait = UPSTREAM_TIMEOUT + Duration::from_secs(1);
+    tokio::time::timeout(wait, h.client.recv_from(&mut buf))
+        .await
+        .expect("client got no response")
+        .unwrap();
+    assert_eq!(id_of(&buf), 2);
+    assert_eq!(rcode_of(&buf), RCODE_NOERROR);
+    requests.try_recv().unwrap();
+}
+
+/// F14. `--resolver` takes an HTTPS URL or a UDP address, both with a
+/// literal IP; the default is HTTPS. Cleartext HTTP is refused.
+#[test]
+fn f14_resolver_argument() {
+    let parse = |s: &str| s.parse::<Resolver>();
+    for ok in [
+        upstream::DEFAULT_RESOLVER,
+        "https://9.9.9.9/dns-query",
+        "https://[2606:4700:4700::1111]/dns-query",
+        "https://10.0.0.1:8443/dns-query",
+    ] {
+        assert!(matches!(parse(ok), Ok(Resolver::Https(_))), "{ok}");
+    }
+    for ok in ["8.8.8.8:53", "[2001:4860:4860::8888]:53"] {
+        assert_eq!(parse(ok), Ok(Resolver::Udp(ok.parse().unwrap())));
+    }
+    for bad in [
+        "",
+        "8.8.8.8",
+        "dns.google:53",
+        "http://1.1.1.1/dns-query",
+        "https://dns.google/dns-query",
+        "https://1.1.1.1@dns.google/dns-query",
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?} accepted");
+    }
 }

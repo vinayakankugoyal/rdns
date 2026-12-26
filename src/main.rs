@@ -3,13 +3,14 @@
 use crate::blocklist::DNSBlocklist;
 use crate::cache::DNSCache;
 use crate::packet::{
-    DNSPacket, MAX_UDP_PAYLOAD, OPCODE_QUERY, Question, RCODE_NOERROR, RCODE_NOTIMP,
-    RCODE_SERVFAIL, Z_CD, set_id,
+    DNSPacket, MAX_UDP_PAYLOAD, OPCODE_QUERY, RCODE_NOERROR, RCODE_NOTIMP, RCODE_SERVFAIL, Z_CD,
+    set_id,
 };
+use crate::upstream::{Resolver, Upstream};
 use chrono::Local;
 use clap::Parser;
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -21,6 +22,7 @@ mod cache;
 mod metrics;
 mod packet;
 mod tui;
+mod upstream;
 
 #[cfg(test)]
 #[path = "spec/forwarder_spec.rs"]
@@ -32,11 +34,6 @@ const METRICS_PORT: u16 = 3030;
 /// Capacity of the broadcast channel used for log lines.
 const LOG_CHANNEL_CAPACITY: usize = 100;
 
-/// Receive buffer for upstream responses: the largest possible UDP
-/// payload, so no response is ever cut short, whatever EDNS size the
-/// client asked the upstream for.
-const MAX_UPSTREAM_PAYLOAD: usize = 65535;
-
 /// How long to wait for the upstream resolver before answering SERVFAIL.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -46,9 +43,10 @@ const CACHE_CLEANUP_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
 struct Args {
-    /// Address of the upstream DNS resolver
-    #[arg(short, long, default_value = "1.1.1.1:53")]
-    resolver: SocketAddr,
+    /// Upstream resolver: https://<ip>/<path> for DNS over HTTPS, or
+    /// <ip>:<port> for plain DNS over UDP, which your ISP can read
+    #[arg(short, long, default_value = upstream::DEFAULT_RESOLVER)]
+    resolver: Resolver,
 
     /// Port to listen on for DNS requests
     #[arg(short, long, default_value_t = 53)]
@@ -73,7 +71,7 @@ struct Args {
 struct Server {
     /// Socket clients talk to us on.
     client_socket: UdpSocket,
-    resolver_addr: SocketAddr,
+    upstream: Upstream,
     /// How long to wait for the upstream before answering SERVFAIL.
     upstream_timeout: Duration,
     cache: DNSCache,
@@ -90,51 +88,6 @@ impl Server {
         let _ = self
             .log_tx
             .send(format!("[{}] {}", timestamp, message.as_ref()));
-    }
-
-    /// Forwards the raw `query` upstream and waits for the response that
-    /// answers `question`. Returns the raw response and its parsed form.
-    ///
-    /// Each query gets its own socket on a kernel-chosen ephemeral port,
-    /// connected to the resolver (so datagrams from any other address are
-    /// discarded by the kernel), and a random transaction ID. A datagram is
-    /// accepted only if it is a well-formed response with that ID to the
-    /// same question; anything else is ignored until the timeout.
-    async fn forward(
-        &self,
-        mut query: Vec<u8>,
-        question: &Question,
-    ) -> io::Result<(Vec<u8>, DNSPacket)> {
-        let local: SocketAddr = if self.resolver_addr.is_ipv4() {
-            (Ipv4Addr::UNSPECIFIED, 0).into()
-        } else {
-            (Ipv6Addr::UNSPECIFIED, 0).into()
-        };
-        let socket = UdpSocket::bind(local).await?;
-        socket.connect(self.resolver_addr).await?;
-
-        let id: u16 = rand::random();
-        set_id(&mut query, id);
-        socket.send(&query).await?;
-
-        let mut buf = vec![0; MAX_UPSTREAM_PAYLOAD];
-        let wait_for_answer = async {
-            loop {
-                let size = socket.recv(&mut buf).await?;
-                let Some(response) = DNSPacket::from_bytes(&buf[..size]) else {
-                    continue;
-                };
-                if response.header.packet_id == id
-                    && response.header.qr == 1
-                    && response.questions.first() == Some(question)
-                {
-                    return Ok((buf[..size].to_vec(), response));
-                }
-            }
-        };
-        tokio::time::timeout(self.upstream_timeout, wait_for_answer)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream timed out"))?
     }
 
     /// Sends `response` to the client that sent `query`. If it is larger
@@ -239,7 +192,11 @@ async fn handle_dns_request(server: Arc<Server>, data: Vec<u8>, source: SocketAd
 
     metrics::CACHE_MISSES.inc();
 
-    let (mut raw, upstream) = match server.forward(data, question).await {
+    let (mut raw, response) = match server
+        .upstream
+        .forward(data, question, server.upstream_timeout)
+        .await
+    {
         Ok(response) => response,
         Err(e) => {
             server.log(format!("[{}] {} -> SERVFAIL ({})", source, q_name, e));
@@ -269,7 +226,7 @@ async fn handle_dns_request(server: Arc<Server>, data: Vec<u8>, source: SocketAd
     // validate either, so caching it would hand it to clients that never
     // asked to skip validation (RFC 4035 §3.2.2).
     if packet.header.z & Z_CD == 0 {
-        server.cache.insert(question.clone(), dnssec_ok, upstream);
+        server.cache.insert(question.clone(), dnssec_ok, response);
     }
 }
 
@@ -293,6 +250,14 @@ async fn cleanup_cache(server: Arc<Server>) {
 async fn main() -> io::Result<()> {
     let args = Args::parse();
 
+    let upstream = match Upstream::new(args.resolver) {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            eprintln!("rdns: not starting: can't set up the HTTPS client: {e:?}");
+            std::process::exit(1);
+        }
+    };
+
     // rdns doesn't answer DNS without its blocklist. A failed download is
     // fatal: exiting lets the service manager start rdns again later
     // (systemd: Restart=always), when the network may be up. The DNS port
@@ -315,7 +280,7 @@ async fn main() -> io::Result<()> {
 
     let server = Arc::new(Server {
         client_socket: UdpSocket::bind(("0.0.0.0", args.port)).await?,
-        resolver_addr: args.resolver,
+        upstream,
         upstream_timeout: UPSTREAM_TIMEOUT,
         cache: DNSCache::new(args.min_cache_ttl),
         blocklist: Arc::new(DNSBlocklist::from_domains(domains)),
@@ -341,7 +306,7 @@ async fn main() -> io::Result<()> {
     let mut buf = [0; MAX_UDP_PAYLOAD];
     loop {
         let (size, source) = server.client_socket.recv_from(&mut buf).await?;
-        if source == server.resolver_addr {
+        if server.upstream.is_udp_peer(source) {
             continue;
         }
 

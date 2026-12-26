@@ -11,6 +11,7 @@ It's like a bouncer for your internet traffic, but written in Rust so it's *memo
 ## Features ✨
 
 *   **Caching that actually works:** We remember where `google.com` is so you don't have to ask every 5 milliseconds. TTLs count down honestly, and NXDOMAIN stays NXDOMAIN.
+*   **Encrypted upstream:** Cache misses go out over DNS-over-HTTPS, so your ISP can't read your lookups. It can still see which IPs you connect to, and your DNS provider sees everything, so pick one you like.
 *   **Blocklisting:** We download a list of "bad" domains and pretend they don't exist. It's not censorship, it's *curated browsing*.
 *   **Metrics:** We expose Prometheus metrics because if you can't graph your DNS latency, are you even an engineer?
 *   **TUI (Terminal User Interface):** Look like a hacker from a 90s movie while monitoring your DNS traffic. Matrix rain not included (yet).
@@ -34,7 +35,13 @@ It's like a bouncer for your internet traffic, but written in Rust so it's *memo
     **Advanced Options:**
     Want to listen on a non-privileged port or use a different upstream resolver? We got you.
     ```bash
-    ./target/release/rdns --port 5353 --resolver 8.8.8.8:53
+    ./target/release/rdns --port 5353 --resolver https://9.9.9.9/dns-query
+    ```
+    The default is `https://1.1.1.1/dns-query`. The host must be an IP address, because rdns can't ask itself where its own DNS server is. If the resolver can't be reached you get SERVFAIL, never a quiet fallback to plaintext.
+
+    Prefer plain old DNS that your ISP can read? Pass an address and port instead:
+    ```bash
+    ./target/release/rdns --resolver 8.8.8.8:53
     ```
 
     **Caching harder than the TTL says:**

@@ -195,7 +195,7 @@ Tests: [`src/spec/blocklist_spec.rs`](../src/spec/blocklist_spec.rs) ·
 
 ## 5. Forwarder, end to end
 
-Source: [`src/main.rs`](../src/main.rs) ·
+Source: [`src/main.rs`](../src/main.rs), [`src/upstream.rs`](../src/upstream.rs) ·
 Tests: [`src/spec/forwarder_spec.rs`](../src/spec/forwarder_spec.rs)
 
 These tests run the real request handler on loopback sockets against a
@@ -204,7 +204,7 @@ scripted upstream resolver and client.
 | ID | Property | Test |
 |----|----------|------|
 | F0 | A forwarded answer reaches the client under the client's own ID, and the next query for the same name, in any case, is served from the cache | `f0_forward_then_cache_hit` |
-| F1 | An upstream datagram is accepted only if it parses, is a response, and matches the query's ID **and** question. Anything else is ignored, never relayed and never cached. Transaction IDs are random. | `f1_mismatched_replies_ignored`, `f1_transaction_ids_are_unpredictable` |
+| F1 | Over UDP, an upstream datagram is accepted only if it parses, is a response, and matches the query's ID **and** question. Anything else is ignored, never relayed and never cached. Transaction IDs are random. | `f1_mismatched_replies_ignored`, `f1_transaction_ids_are_unpredictable` |
 | F2 | Every query is answered: if the upstream stays silent, the client gets SERVFAIL after the timeout. Concurrent queries never share state, so out-of-order answers reach the right clients. | `f2_unanswered_queries_get_servfail`, `f2_concurrent_queries_are_kept_apart` |
 | F3 | Negative answers are replayed from the cache with their RCODE and SOA; error responses are relayed but not cached | `f3_negative_answers_keep_rcode_and_errors_are_not_cached` |
 | F4 | A TC = 1 response is relayed with TC = 1 and not cached | `f4_truncated_responses_relayed_not_cached` |
@@ -214,12 +214,23 @@ scripted upstream resolver and client.
 | F8 | **CD isolation:** a client that leaves CD clear never gets data the upstream would only return with CD set, i.e. data that failed the upstream's DNSSEC validation (RFC 4035 §3.2.2). Answers to CD = 1 queries are relayed but not cached. Regression for [#16](https://github.com/vinayakankugoyal/rdns/issues/16) | `f8_cd_answers_are_not_cached`; **proof** ([`cd_isolation`](../formal/Rdns/Forwarder.lean): after any earlier queries, a CD = 0 query gets exactly the upstream's CD = 0 answer) |
 | F9 | A client that leaves DO clear gets no RRSIG, NSEC or NSEC3 records it didn't ask for, and one that sets DO is never served an answer fetched without them (RFC 4035 §3.2.1): cache entries are keyed by the question and the DO bit. Regression for [#19](https://github.com/vinayakankugoyal/rdns/issues/19) | `f9_do_answers_are_kept_apart`, `c9_entries_are_keyed_by_do`; **proof** that an entry for one DO bit never answers the other ([`do_isolation`](../formal/Rdns/Forwarder.lean)) |
 | F10 | A message with an opcode other than QUERY gets NOTIMP and is neither answered from the cache or blocklist nor forwarded (RFC 1035 §4.1.1). Regression for [#22](https://github.com/vinayakankugoyal/rdns/issues/22) | `f10_other_opcodes_get_notimp`; **proof** ([`other_opcodes_notimp`](../formal/Rdns/Forwarder.lean), whatever is cached) |
+| F11 | Over HTTPS (RFC 8484), a query is POSTed as `application/dns-message` with ID 0 and is otherwise the client's. The answer is relayed as in F6 and cached as in F0 | `f11_doh_forward_then_cache_hit` |
+| F12 | **No plaintext fallback:** if the HTTPS resolver refuses the connection, stalls, answers with a status other than 200 (redirects aren't followed), or sends anything but a DNS response to the question asked, the client gets SERVFAIL, nothing is cached, and the query is never sent as plain DNS | `f12_doh_failures_never_fall_back_to_plaintext` |
+| F13 | An HTTP/2 connection to the resolver that dies silently is noticed and replaced in time to answer the query that hit it | `f13_doh_survives_a_dead_connection` |
+| F14 | `--resolver` is `https://<ip>/<path>` or `<ip>:<port>`. Cleartext HTTP is refused, and so are host names, which rdns would need DNS to look up. The default is HTTPS | `f14_resolver_argument` |
 
-How F1 and F2 are achieved: each forwarded query uses its own UDP socket,
+How F1 and F2 are achieved over UDP: each forwarded query uses its own UDP socket,
 on a port the kernel picks, connected to the resolver so that the kernel
 discards datagrams from any other address. Its transaction ID comes from a
 CSPRNG. There is no shared table of pending queries, so nothing can leak,
 wrap or collide, and the timeout bounds every query's lifetime.
+
+Over HTTPS, TLS does F1's job: the resolver must present a certificate the
+system trusts for its IP address, so nobody else can answer, and HTTP pairs
+each response with its request. That leaves the transaction ID with nothing
+to do, so it is 0, as RFC 8484 §4.1 asks. The TLS layer is rustls's and is
+trusted, not tested here: the tests run the same client over cleartext
+HTTP/2 on loopback.
 
 ## Bugs this spec found
 
